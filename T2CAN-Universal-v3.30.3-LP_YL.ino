@@ -61,6 +61,7 @@
 #include "driver_monitor_capture_pure.h"
 #include "r79_fixed_policy_pure.h"
 #include "r79_dms_composition_pure.h"
+#include "speed_offset_pure.h"
 #include "tsl9_hands_on_0x399_pure.h"
 #include "fixed_point_pure.h"
 #include "text_format_arduino.h"
@@ -207,6 +208,7 @@ void setup() {
   ulcCfgLoadAndMigrate();
   retiredLabSpeedSettingsCleanup();
   visionControlCfgLoad();
+  speedOffsetCfgLoad();
   autoLaneChangeLabCfgLoadAndMigrate();
   countryOverrideCfgLoad();
   r79CfgLoad();

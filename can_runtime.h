@@ -488,8 +488,10 @@ static void canTaskMcp(void* arg) {
           visionControlObserveStock(stock, countryRxEpoch, claimed || ulcClaimed, prefetchedRxMs[bi]);
         } else if (mux == 0u) injectTLSSC(stock);
       }
-      if (!activeProfileIsModelS2017() && partyId == 0x3FD && rxf.can_dlc == 8)
+      if (!activeProfileIsModelS2017() && partyId == 0x3FD && rxf.can_dlc == 8) {
         visionControlObserveBody(rxf, countryRxEpoch, prefetchedRxMs[bi]);
+        speedOffsetObserveBodyCanA(rxf, countryRxEpoch, prefetchedRxMs[bi]);
+      }
       if (activeCanAIsParty()) {
         // Party CAN on CAN A: Nag Killer is topology-gated. Keep YL-only
         // DAS/Summon/visual-debug behavior explicitly model-gated so selecting

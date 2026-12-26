@@ -1313,16 +1313,293 @@ static bool fsdLabToggleFromButton(bool visualisationOnly = false) {
   xSemaphoreGive(canTxBarrierMutex);
   return allowed;
 }
-static bool fsdLabValidateEcho(twai_message_t *frame, void *) {
-  return twaiNonSummonAdmissionOpen() && fsdLabComposeLocked(*frame);
+static portMUX_TYPE speedOffsetMux = portMUX_INITIALIZER_UNLOCKED;
+static SpeedOffsetConfigPure speedOffsetConfig = {
+    false, SPEED_OFFSET_DEFAULT_PERCENT_PURE, SPEED_OFFSET_PROFILE_STOCK_PURE, false};
+static bool speedOffsetStockValid = false;
+static uint8_t speedOffsetStockPercent = 0u;
+static uint8_t speedOffsetStockProfile = 0u;
+static uint32_t speedOffsetStockMs = 0u;
+static uint32_t speedOffsetRxCount = 0u;
+static uint32_t speedOffsetTxOk = 0u;
+static uint32_t speedOffsetTxFail = 0u;
+static bool speedOffsetDcasStockValid = false;
+static uint8_t speedOffsetDcasStockBit = 0u;
+static uint32_t speedOffsetDcasStockMs = 0u;
+static uint32_t speedOffsetDcasRxCount = 0u;
+static uint32_t speedOffsetDcasTxOk = 0u;
+static uint32_t speedOffsetDcasTxFail = 0u;
+
+static bool speedOffsetSupported() {
+  return !activeProfileIsModelS2017() &&
+         vehicleProfileTopologyValid(activeVehicleProfile, activeVehicleTopology);
+}
+
+static SpeedOffsetConfigPure speedOffsetConfigSnapshot() {
+  portENTER_CRITICAL(&speedOffsetMux);
+  const SpeedOffsetConfigPure cfg = speedOffsetConfig;
+  portEXIT_CRITICAL(&speedOffsetMux);
+  return cfg;
+}
+
+static bool speedOffsetControlActive() {
+  if (!speedOffsetSupported()) return false;
+  const SpeedOffsetConfigPure cfg = speedOffsetConfigSnapshot();
+  if (!speedOffsetAnyOverrideSelectedPure(cfg)) return false;
+  return r79DmsApDelayReady();
+}
+
+static void speedOffsetCfgLoad() {
+  SpeedOffsetConfigPure loaded = {
+      false, SPEED_OFFSET_DEFAULT_PERCENT_PURE, SPEED_OFFSET_PROFILE_STOCK_PURE, false};
+  Preferences p;
+  if (p.begin("features", true)) {
+    const uint32_t packed = p.getUInt("spdOffCfg", 0u);
+    p.end();
+    SpeedOffsetConfigPure parsed = {};
+    if (speedOffsetUnpackNvsPure(packed, parsed)) loaded = parsed;
+  }
+  portENTER_CRITICAL(&speedOffsetMux);
+  speedOffsetConfig = loaded;
+  portEXIT_CRITICAL(&speedOffsetMux);
+}
+
+static bool speedOffsetApplySettings(bool enabled, uint8_t percent,
+                                     uint8_t profile, bool clearDcas) {
+  if (!speedOffsetPercentValidPure(percent) ||
+      !speedOffsetProfileValidPure(profile) || !canTxBarrierMutex)
+    return false;
+  const SpeedOffsetConfigPure next = {enabled, percent, profile, clearDcas};
+  if (speedOffsetAnyOverrideSelectedPure(next) && !speedOffsetSupported())
+    return false;
+  if (xSemaphoreTake(canTxBarrierMutex, portMAX_DELAY) != pdTRUE) return false;
+  Preferences p;
+  bool saved = false;
+  if (p.begin("features", false)) {
+    saved = p.putUInt("spdOffCfg", speedOffsetPackNvsPure(next)) ==
+            sizeof(uint32_t);
+    p.end();
+  }
+  if (saved) {
+    portENTER_CRITICAL(&speedOffsetMux);
+    speedOffsetConfig = next;
+    portEXIT_CRITICAL(&speedOffsetMux);
+  }
+  xSemaphoreGive(canTxBarrierMutex);
+  return saved;
+}
+
+static bool speedOffsetObserveMux0AndWantEcho(const twai_message_t &stock) {
+  if (!speedOffsetMux0FramePure(stock.identifier, stock.data_length_code,
+                                stock.extd, stock.rtr, stock.data))
+    return false;
+  const uint32_t now = (uint32_t)millis();
+  const int8_t dcasBit = speedOffsetReadDcasBitPure(stock.data);
+  portENTER_CRITICAL(&speedOffsetMux);
+  if (dcasBit >= 0) {
+    speedOffsetDcasStockValid = true;
+    speedOffsetDcasStockBit = (uint8_t)dcasBit;
+    speedOffsetDcasStockMs = now;
+    speedOffsetDcasRxCount++;
+  }
+  const SpeedOffsetConfigPure cfg = speedOffsetConfig;
+  portEXIT_CRITICAL(&speedOffsetMux);
+  if (!speedOffsetSupported() || !cfg.clearDcas || !r79DmsApDelayReady())
+    return false;
+  return dcasBit == 1;
+}
+
+static bool speedOffsetComposeMux0Locked(twai_message_t &frame) {
+  if (!speedOffsetMux0FramePure(frame.identifier, frame.data_length_code,
+                                frame.extd, frame.rtr, frame.data))
+    return false;
+  const SpeedOffsetConfigPure cfg = speedOffsetConfigSnapshot();
+  const bool active = speedOffsetSupported() && cfg.clearDcas &&
+                      r79DmsApDelayReady();
+  return speedOffsetApplyMux0DcasPure(frame.data, frame.data_length_code,
+                                      active, cfg.clearDcas);
+}
+
+static void speedOffsetRecordDcasTx(esp_err_t err) {
+  portENTER_CRITICAL(&speedOffsetMux);
+  if (err == ESP_OK) speedOffsetDcasTxOk++;
+  else speedOffsetDcasTxFail++;
+  portEXIT_CRITICAL(&speedOffsetMux);
+}
+
+static bool speedOffsetObserveAndWantEcho(const twai_message_t &stock) {
+  if (!speedOffsetFramePure(stock.identifier, stock.data_length_code,
+                            stock.extd, stock.rtr, stock.data))
+    return false;
+  const uint32_t now = (uint32_t)millis();
+  const uint8_t stockPct = speedOffsetReadPercentPure(stock.data);
+  const uint8_t stockProf = speedOffsetReadProfilePure(stock.data);
+  portENTER_CRITICAL(&speedOffsetMux);
+  speedOffsetStockValid = true;
+  speedOffsetStockPercent = stockPct;
+  speedOffsetStockProfile = stockProf;
+  speedOffsetStockMs = now;
+  speedOffsetRxCount++;
+  const SpeedOffsetConfigPure cfg = speedOffsetConfig;
+  portEXIT_CRITICAL(&speedOffsetMux);
+  if (!speedOffsetSupported() || !speedOffsetAnyMux2SelectedPure(cfg) ||
+      !r79DmsApDelayReady())
+    return false;
+  uint8_t scratch[8];
+  memcpy(scratch, stock.data, 8u);
+  return speedOffsetApplyMux2Pure(scratch, 8u, true, cfg);
+}
+
+static bool speedOffsetComposeLocked(twai_message_t &frame) {
+  if (!speedOffsetFramePure(frame.identifier, frame.data_length_code,
+                            frame.extd, frame.rtr, frame.data))
+    return false;
+  const SpeedOffsetConfigPure cfg = speedOffsetConfigSnapshot();
+  const bool active = speedOffsetSupported() &&
+                      speedOffsetAnyMux2SelectedPure(cfg) &&
+                      r79DmsApDelayReady();
+  return speedOffsetApplyMux2Pure(frame.data, frame.data_length_code, active,
+                                  cfg);
+}
+
+static void speedOffsetRecordTx(esp_err_t err) {
+  portENTER_CRITICAL(&speedOffsetMux);
+  if (err == ESP_OK) speedOffsetTxOk++;
+  else speedOffsetTxFail++;
+  portEXIT_CRITICAL(&speedOffsetMux);
+}
+
+// Mirror 0x3FD MUX0 (DCAS bit60) and MUX2 (offset/profile) on Body CAN A when
+// wired in Standard Body+Chassis topology, matching PR #33 dual-bus behavior.
+static void speedOffsetObserveBodyCanA(const struct can_frame &src,
+                                       uint32_t txEpoch, uint32_t receivedMs) {
+  if (!speedOffsetSupported() || !activeCanAIsBody() ||
+      (src.can_id & ~0x7FFu) != 0u || src.can_id != 0x3FDu || src.can_dlc != 8u)
+    return;
+  const uint8_t mux = src.data[0] & 0x07u;
+  if (mux != 0u && mux != 2u) return;
+  const SpeedOffsetConfigPure cfg = speedOffsetConfigSnapshot();
+  const bool want = mux == 0u ? cfg.clearDcas : speedOffsetAnyMux2SelectedPure(cfg);
+  if (!want || !r79DmsApDelayReady()) return;
+  if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) return;
+  struct can_frame out = src;
+  const bool ready = !canTxAdministrativeHold && mcpReady &&
+      canTxBarrierAllowsMaskedPure(canTxBarrierState, txEpoch, CAN_TX_FRESH_PARTY) &&
+      (uint32_t)((uint32_t)millis() - receivedMs) <= 100u &&
+      r79DmsApDelayReady();
+  bool changed = false;
+  if (ready) {
+    const SpeedOffsetConfigPure liveCfg = speedOffsetConfigSnapshot();
+    if (mux == 0u)
+      changed = speedOffsetApplyMux0DcasPure(out.data, 8u, true, liveCfg.clearDcas);
+    else
+      changed = speedOffsetApplyMux2Pure(out.data, 8u, true, liveCfg);
+  }
+  if (changed) {
+    const MCP2515::ERROR res = Can_A.sendMessage(&out);
+    const bool ok = res == MCP2515::ERROR_OK;
+    canATraceRecordTx(&out, ok ? MCP_TX_OK : MCP_TX_SEND_ERROR, res,
+                      CAN_TX_TRACE_SOURCE_DEFAULT);
+    if (ok) { ++mcpTxOk; mcpTxFailConsecutive = 0; }
+    else if (res != MCP2515::ERROR_ALLTXBUSY) {
+      ++mcpTxFail;
+      if (mcpTxFailConsecutive < 255u) ++mcpTxFailConsecutive;
+    }
+    const esp_err_t err = ok ? ESP_OK : ESP_FAIL;
+    if (mux == 0u) speedOffsetRecordDcasTx(err);
+    else speedOffsetRecordTx(err);
+  }
+  xSemaphoreGive(canTxBarrierMutex);
+}
+
+static String getSpeedOffsetStatsJson() {
+  const uint32_t now = (uint32_t)millis();
+  SpeedOffsetConfigPure cfg;
+  bool stockValid, dcasValid;
+  uint8_t stockPct, stockProf, dcasBit;
+  uint32_t stockMs, rxCount, txOk, txFail;
+  uint32_t dcasRxCount, dcasTxOk, dcasTxFail;
+  portENTER_CRITICAL(&speedOffsetMux);
+  cfg = speedOffsetConfig;
+  stockValid = speedOffsetStockValid;
+  stockPct = speedOffsetStockPercent;
+  stockProf = speedOffsetStockProfile;
+  stockMs = speedOffsetStockMs;
+  rxCount = speedOffsetRxCount;
+  txOk = speedOffsetTxOk;
+  txFail = speedOffsetTxFail;
+  dcasValid = speedOffsetDcasStockValid;
+  dcasBit = speedOffsetDcasStockBit;
+  dcasRxCount = speedOffsetDcasRxCount;
+  dcasTxOk = speedOffsetDcasTxOk;
+  dcasTxFail = speedOffsetDcasTxFail;
+  portEXIT_CRITICAL(&speedOffsetMux);
+
+  bool apValid, apActive;
+  nagApGateSnapshot(apValid, apActive);
+  const bool supported = speedOffsetSupported();
+  const bool anySelected = speedOffsetAnyOverrideSelectedPure(cfg);
+  const bool delayReady = r79DmsApDelayReady();
+  const bool gateOpen = supported && anySelected && delayReady;
+  const char *stateName = !supported ? "UNSUPPORTED"
+      : !anySelected ? "OFF"
+      : (!apValid || !apActive) ? "WAIT_AP"
+      : !delayReady ? "WAIT_DELAY"
+      : (!stockValid && !dcasValid) ? "WAIT_STOCK"
+      : "ACTIVE";
+
+  String json;
+  JsonWriterArduino jw(json);
+  jw.boolean("supported", supported);
+  jw.boolean("enabled", cfg.enabled);
+  jw.boolean("clearDcas", cfg.clearDcas);
+  jw.u32("percent", cfg.percent);
+  jw.u32("profile", cfg.profile);
+  jw.boolean("apActive", apValid && apActive);
+  jw.boolean("delayReady", delayReady);
+  jw.boolean("gateOpen", gateOpen);
+  jw.string("state", stateName);
+  jw.boolean("stockValid", stockValid);
+  jw.u32("stockPercent", stockPct);
+  jw.u32("stockProfile", stockProf);
+  jw.u32("rxAgeMs", stockValid ? (uint32_t)(now - stockMs) : 999999u);
+  jw.u32("rxCount", rxCount);
+  jw.u32("txOk", txOk);
+  jw.u32("txFail", txFail);
+  jw.boolean("dcasStockValid", dcasValid);
+  jw.u32("dcasStockBit", dcasBit);
+  jw.u32("dcasRxCount", dcasRxCount);
+  jw.u32("dcasTxOk", dcasTxOk);
+  jw.u32("dcasTxFail", dcasTxFail);
+  jw.finish();
+  return json;
+}
+
+struct Mux2EchoCtx {
+  bool fsdApplied;
+  bool speedApplied;
+};
+static bool mux2ValidateEcho(twai_message_t *frame, void *ctxPtr) {
+  if (!frame || !ctxPtr || !twaiNonSummonAdmissionOpen()) return false;
+  Mux2EchoCtx *ctx = static_cast<Mux2EchoCtx *>(ctxPtr);
+  ctx->fsdApplied = fsdLabComposeLocked(*frame);
+  ctx->speedApplied = speedOffsetComposeLocked(*frame);
+  return ctx->fsdApplied || ctx->speedApplied;
 }
 static void fsdLabEchoMux2(const twai_message_t &stock, uint32_t epoch) {
-  if (fsdLabFrameIndex(stock) != 1 || !fsdLabObserveStock(stock)) return;
+  if (fsdLabFrameIndex(stock) != 1) return;
+  const bool fsdWant = fsdLabObserveStock(stock);
+  const bool speedWant = speedOffsetObserveAndWantEcho(stock);
+  if (!fsdWant && !speedWant) return;
   twai_message_t out = stock;
   out.flags = 0;
+  Mux2EchoCtx ctx = {};
   const esp_err_t err = canTxTwaiTransmitValidated(&out, epoch,
-      CAN_TX_FRESH_VH, fsdLabValidateEcho, nullptr);
-  fsdLabRecordTx(1u, err);
+      CAN_TX_FRESH_VH, mux2ValidateEcho, &ctx);
+  if (ctx.fsdApplied || fsdWant)
+    fsdLabRecordTx(1u, ctx.fsdApplied ? err : ESP_ERR_INVALID_STATE);
+  if (ctx.speedApplied || (speedWant && err != ESP_OK))
+    speedOffsetRecordTx(ctx.speedApplied ? err : ESP_ERR_INVALID_STATE);
 }
 
 // Every path that can change R79 authorization takes the TX barrier before
@@ -5060,16 +5337,19 @@ static bool requestTurnSignalPulseFromButton(uint8_t dir, bool apLaneChange) {
 
 // Keep ordinary TLSSC transport admission under the enqueue barrier.
 static esp_err_t tlsscTransmitGuarded(const twai_message_t *out,
-    uint32_t epoch, bool tlsscTx, bool &fsdApplied) {
+    uint32_t epoch, bool tlsscTx, bool &fsdApplied, bool &dcasApplied) {
   fsdApplied = false;
+  dcasApplied = false;
   if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) return ESP_ERR_INVALID_STATE;
   esp_err_t err = ESP_ERR_INVALID_STATE;
   twai_message_t composed = *out;
   const bool fsdTx = fsdLabComposeLocked(composed);
+  const bool dcasTx = speedOffsetComposeMux0Locked(composed);
   fsdApplied = fsdTx;
+  dcasApplied = dcasTx;
   const uint8_t freshMask = activeProfileIsModelS2017() ? CAN_TX_FRESH_PARTY
       : tlsscTx ? CAN_TX_FRESH_BOTH : CAN_TX_FRESH_VH;
-  if ((tlsscTx || fsdTx) && !canTxAdministrativeHold && autopilotControlTransportReady() &&
+  if ((tlsscTx || fsdTx || dcasTx) && !canTxAdministrativeHold && autopilotControlTransportReady() &&
       canTxBarrierAllowsMaskedPure(canTxBarrierState, epoch, freshMask) &&
       autopilotControlAdmissionOpen()) {
     err = autopilotControlTransmitLocked(&composed, 0);
@@ -5083,6 +5363,7 @@ static void injectTLSSC(const twai_message_t &src) {
     const uint32_t now = (uint32_t)millis();
     const uint32_t txEpoch = canTxEpochSnapshot();
     const bool fsdTx = fsdLabObserveStock(src);
+    const bool dcasTx = speedOffsetObserveMux0AndWantEcho(src);
     bool en, ap, noa, blockNoa, injected, clearPending;
     portENTER_CRITICAL(&stateMux);
     en = tlsscEnabled;
@@ -5105,7 +5386,7 @@ static void injectTLSSC(const twai_message_t &src) {
     bool tlsscTx = false;
     bool tlsscClearTx = false;
 
-    // MUX0 has a single stock-follow clone for TLSSC.
+    // MUX0 has a single stock-follow clone for TLSSC, FSD Visualisation, and Clear DCAS.
     if (!desiredActive) {
       if (injected && !clearPending) {
         portENTER_CRITICAL(&stateMux);
@@ -5132,17 +5413,20 @@ static void injectTLSSC(const twai_message_t &src) {
       }
     }
 
-    if (!tlsscTx && !fsdTx) return;
+    if (!tlsscTx && !fsdTx && !dcasTx) return;
 
     // TLSSC is lower priority than Summon and must never block CAN B RX.
     if (!autopilotControlAdmissionOpen()) {
       if (tlsscTx) sumTxFail++;
       if (fsdTx) fsdLabRecordTx(0u, ESP_ERR_TIMEOUT);
+      if (dcasTx) speedOffsetRecordDcasTx(ESP_ERR_TIMEOUT);
       return;
     }
     bool fsdApplied = false;
-    const esp_err_t err = tlsscTransmitGuarded(&out, txEpoch, tlsscTx, fsdApplied);
+    bool dcasApplied = false;
+    const esp_err_t err = tlsscTransmitGuarded(&out, txEpoch, tlsscTx, fsdApplied, dcasApplied);
     if (fsdTx || fsdApplied) fsdLabRecordTx(0u, fsdApplied ? err : ESP_ERR_INVALID_STATE);
+    if (dcasTx || dcasApplied) speedOffsetRecordDcasTx(dcasApplied ? err : ESP_ERR_INVALID_STATE);
     if (!tlsscTx) return;
     portENTER_CRITICAL(&stateMux);
     if (tlsscClearTx) {

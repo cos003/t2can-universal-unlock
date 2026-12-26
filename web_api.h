@@ -2950,6 +2950,78 @@ static void httpDriverMonitoringControlUpdate() {
   server.send(200, "application/json", driverMonitoringControlJson());
 }
 
+static bool parseStrictUintArg(const String &raw, uint32_t maxValue, uint32_t &out) {
+  if (!raw.length() || raw.length() > 5) return false;
+  uint32_t val = 0u;
+  for (size_t i = 0; i < raw.length(); ++i) {
+    const char c = raw[i];
+    if (c < '0' || c > '9') return false;
+    val = val * 10u + (uint32_t)(c - '0');
+    if (val > maxValue) return false;
+  }
+  out = val;
+  return true;
+}
+
+static void httpSpeedOffsetStats() {
+  server.send(200, "application/json", getSpeedOffsetStatsJson());
+}
+
+static void httpSpeedOffsetUpdate() {
+  SpeedOffsetConfigPure next = speedOffsetConfigSnapshot();
+  bool anyArg = false;
+  if (server.hasArg("enabled")) {
+    bool enabled = false;
+    if (!httpBoolArg("enabled", enabled)) {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid enabled\"}");
+      return;
+    }
+    next.enabled = enabled;
+    anyArg = true;
+  }
+  if (server.hasArg("percent")) {
+    uint32_t pct = 0u;
+    if (!parseStrictUintArg(server.arg("percent"), SPEED_OFFSET_MAX_PERCENT_PURE, pct)) {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid percent (0..63)\"}");
+      return;
+    }
+    next.percent = (uint8_t)pct;
+    anyArg = true;
+  }
+  if (server.hasArg("profile")) {
+    uint32_t prof = 0u;
+    if (!parseStrictUintArg(server.arg("profile"), 255u, prof) ||
+        !speedOffsetProfileValidPure((uint8_t)prof)) {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid profile\"}");
+      return;
+    }
+    next.profile = (uint8_t)prof;
+    anyArg = true;
+  }
+  if (server.hasArg("clearDcas")) {
+    bool clearDcas = false;
+    if (!httpBoolArg("clearDcas", clearDcas)) {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid clearDcas\"}");
+      return;
+    }
+    next.clearDcas = clearDcas;
+    anyArg = true;
+  }
+  if (!anyArg) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"missing parameters\"}");
+    return;
+  }
+  if (speedOffsetAnyOverrideSelectedPure(next) && !speedOffsetSupported()) {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"speed offset unavailable for current profile\"}");
+    return;
+  }
+  if (!speedOffsetApplySettings(next.enabled, next.percent, next.profile, next.clearDcas)) {
+    server.send(503, "application/json", "{\"ok\":false,\"error\":\"save failed\"}");
+    return;
+  }
+  server.send(200, "application/json", getSpeedOffsetStatsJson());
+}
+
 static String isaSuppressionControlJson() {
   uint32_t modified, txOk, txFail;
   portENTER_CRITICAL(&isaSuppressionControlMux);
@@ -5898,6 +5970,8 @@ static void webTask(void *arg) {
               httpDriverMonitoringControlConfig);
     server.on("/api/driver-monitoring/config", HTTP_POST,
               httpDriverMonitoringControlUpdate);
+    server.on("/api/speed-offset/stats", HTTP_GET, httpSpeedOffsetStats);
+    server.on("/api/speed-offset/update", HTTP_POST, httpSpeedOffsetUpdate);
     server.on("/api/continuous-ap/config", HTTP_GET, httpContinuousApControlConfig);
     server.on("/api/continuous-ap/config", HTTP_POST, httpContinuousApControlUpdate);
     server.on("/api/isa-suppression/config", HTTP_GET,
