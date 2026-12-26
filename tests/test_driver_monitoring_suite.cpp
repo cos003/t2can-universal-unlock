@@ -79,7 +79,16 @@ int run() {
          R79_DMS_STOCK_NONE_PURE);
   assert(r79DmsStockDispositionPure(false, true, false, false) ==
          R79_DMS_STOCK_NONE_PURE);
-  return 0;
+
+  assert(r79DmsEffectiveDelayMsPure(false, 0u, 2u) == 3000u);
+  assert(r79DmsEffectiveDelayMsPure(true, 0u, 8u) == 3000u);
+  assert(r79DmsEffectiveDelayMsPure(true, 1u, 5u) == 5000u);
+  R79DmsApDelaySessionPure sess = {};
+  r79DmsApDelayObservePure(sess, 500u, true, true, 3000u);
+  assert(!r79DmsApDelayReadyPure(sess, 3499u, true, true, 3000u));
+  assert(r79DmsApDelayReadyPure(sess, 3500u, true, true, 3000u));
+  r79DmsApDelayObservePure(sess, 3600u, true, false, 3000u);
+  assert(!sess.active);
   return 0;
 }
 } // namespace case_r79_dms_composition_pure

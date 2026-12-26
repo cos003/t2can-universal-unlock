@@ -40,6 +40,7 @@ static void invalidateCanTxStateInternal(uint8_t invalidatedBusMask) {
   portENTER_CRITICAL(&stateMux);
   if (inv.invalidateDas || inv.invalidateTemplate) {
     r79ApGateSession = {};
+    r79DmsApDelaySession = {};
     __atomic_add_fetch(&r79ApGateGeneration, 1u, __ATOMIC_ACQ_REL);
   }
   if (inv.invalidateDas) {

@@ -18,8 +18,9 @@ code=r'''
 int stateMux=0,driverMonitoringControlMux=0,roadContextMux=0;
 void portENTER_CRITICAL(int*){}void portEXIT_CRITICAL(int*){}
 bool driverMonitoringDisableEnabled=true;
-bool profileSupported=true,apValid=true,apActive=false;
+bool profileSupported=true,apValid=true,apActive=false,dmsDelayReady=false;
 bool activeProfileDmsNagSupported(){return profileSupported;}
+bool r79DmsApDelayReady(){return dmsDelayReady;}
 void nagApGateSnapshot(bool& valid,bool& active){valid=apValid;active=apActive;}
 uint32_t millis(){return 100u;}
 struct twai_message_t {uint8_t data[8]={0};int flags=0;};
@@ -51,7 +52,8 @@ void reset(){sends=0;tlsscEnabled=true;gateAPActive=gateNOAActive=tlsscBlockInNo
 int main(){
  // A parked/inactive AP state cannot activate either removed test's local bypass.
  assert(!r79DmsControlActive());
- apActive=true;assert(r79DmsControlActive());
+ apActive=true;assert(!r79DmsControlActive()); // held during AP stabilization delay
+ dmsDelayReady=true;assert(r79DmsControlActive());
  apValid=false;assert(!r79DmsControlActive());apValid=true;
  driverMonitoringDisableEnabled=false;assert(!r79DmsControlActive());driverMonitoringDisableEnabled=true;
  profileSupported=false;assert(!r79DmsControlActive());profileSupported=true;

@@ -51,6 +51,8 @@ struct R79RuntimeStatus {
 // AP control is opt-in; configuration and session are protected by stateMux.
 static R79ApGateConfigPure r79ApGateConfig = {false, R79_AP_GATE_BLOCK_PURE, 2u};
 static R79ApGateSessionPure r79ApGateSession = {};
+static R79DmsApDelaySessionPure r79DmsApDelaySession = {};
+static bool r79DmsApDelayReady();
 static volatile uint32_t r79ApGateGeneration = 1u;
 static constexpr uint32_t R79_AP_DAS_FRESH_MS = 3000u;
 
@@ -274,8 +276,9 @@ static bool r79DmsControlActive() {
   bool apValid, apActive;
   nagApGateSnapshot(apValid, apActive);
   return driverMonitoringDisablePolicyActivePure(
-      driverMonitoringControlSnapshot(), activeProfileDmsNagSupported(),
-      apValid, apActive);
+             driverMonitoringControlSnapshot(), activeProfileDmsNagSupported(),
+             apValid, apActive) &&
+         r79DmsApDelayReady();
 }
 
 static inline bool r79DmsApplyFinal(uint8_t *data) {
@@ -1516,12 +1519,33 @@ static R79ApGateDecisionPure r79ApGateDecisionLocked(uint32_t now) {
       dasStateApActivePure(dasAutopilotStateValid, dasAutopilotState4));
 }
 
+static uint32_t r79DmsEffectiveDelayMsLocked() {
+  return r79DmsEffectiveDelayMsPure(
+      r79ApGateConfig.enabled, r79ApGateConfig.mode,
+      r79ApGateConfig.delaySeconds);
+}
+
+static bool r79DmsApDelayReady() {
+  const uint32_t now = (uint32_t)millis();
+  bool ready = false;
+  portENTER_CRITICAL(&stateMux);
+  ready = r79DmsApDelayReadyPure(
+      r79DmsApDelaySession, now, r79ApDasFreshLocked(now),
+      dasStateApActivePure(dasAutopilotStateValid, dasAutopilotState4),
+      r79DmsEffectiveDelayMsLocked());
+  portEXIT_CRITICAL(&stateMux);
+  return ready;
+}
+
 static void r79ApGateObserveLocked(uint32_t now) {
   const bool wasActive = r79ApGateSession.active;
   const bool wasReleased = r79ApGateSession.released;
-  r79ApGateObservePure(r79ApGateSession, r79ApGateConfig, now,
-      r79ApDasFreshLocked(now),
-      dasStateApActivePure(dasAutopilotStateValid, dasAutopilotState4));
+  const bool dasFresh = r79ApDasFreshLocked(now);
+  const bool apActive = dasStateApActivePure(dasAutopilotStateValid, dasAutopilotState4);
+  r79ApGateObservePure(r79ApGateSession, r79ApGateConfig, now, dasFresh, apActive);
+  r79DmsApDelayObservePure(
+      r79DmsApDelaySession, now, dasFresh, apActive,
+      r79DmsEffectiveDelayMsLocked());
   if (r79ApGateConfig.enabled &&
       (wasActive != r79ApGateSession.active ||
        (wasReleased && !r79ApGateSession.released)))
@@ -5773,6 +5797,7 @@ static void r79CfgLoad() {
   portENTER_CRITICAL(&stateMux);
   r79ApGateConfig = apConfig;
   r79ApGateSession = {};
+  r79DmsApDelaySession = {};
   portEXIT_CRITICAL(&stateMux);
   portENTER_CRITICAL(&r79LabMux);
   r79Bit18Policy = r79Bit18PolicySanitizePure(stored);
@@ -5815,6 +5840,7 @@ static bool r79ApControlApply(const R79ApGateConfigPure &next) {
   portENTER_CRITICAL(&stateMux);
   r79ApGateConfig = next;
   r79ApGateSession = {};
+  r79DmsApDelaySession = {};
   __atomic_add_fetch(&r79ApGateGeneration, 1u, __ATOMIC_ACQ_REL);
   updateR79ManualSuppressionLocked((uint32_t)millis(), true);
   portEXIT_CRITICAL(&stateMux);
